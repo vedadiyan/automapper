@@ -23,6 +23,10 @@ func typeOf(t reflect.Type) RType {
 	return out
 }
 
+func TypeFrom(t reflect.Type) RType {
+	return typeOf(t)
+}
+
 func TypeOf(i any) RType {
 	return typeOf(reflect.TypeOf(i))
 }

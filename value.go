@@ -22,6 +22,10 @@ func valueOf(r reflect.Value) RValue {
 	return out
 }
 
+func ValueFrom(r reflect.Value) RValue {
+	return valueOf(r)
+}
+
 func (rv RValue) Reference(n int) RValue {
 	return reference(n, rv)
 }
