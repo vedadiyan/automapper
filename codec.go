@@ -77,11 +77,23 @@ func ConvertCodec(sourceType RType, targetType RType) Codec {
 	if !sourceType.ConvertibleTo(targetType) {
 		return nil
 	}
+	if sourceType.Kind() == reflect.Slice && targetType.Kind() == reflect.Array {
+		return copyToArray
+	}
 
 	return func(sourceValue RValue, targetValue RValue) error {
 		targetValue.SetAt(valueOf(sourceValue.Convert(targetType.GoType())), targetType.PointerCount())
 		return nil
 	}
+}
+
+// copyToArray copies a slice to an array with the same type of elements. Go cannot
+// convert a slice that is shorter than the array, so the rest of it is set to zero.
+func copyToArray(sourceValue RValue, targetValue RValue) error {
+	for i := reflect.Copy(targetValue.Value, sourceValue.Value); i < targetValue.Len(); i++ {
+		targetValue.Index(i).SetZero()
+	}
+	return nil
 }
 
 // StructCodec maps structs field by field. Embedded structs are handled the way

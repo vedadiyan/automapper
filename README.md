@@ -15,6 +15,7 @@ Automapper maps values between different Go types using pre-built codecs. It sup
 - Assignable type support
 - Convertible type support
 - Slice and array mapping
+- Embedded structs, whose fields are treated as fields of the outer struct
 - Map key and value mapping
 - Pointer-aware mapping
 - Custom codecs
@@ -403,16 +404,16 @@ mapper.CreateCodecFor[Source, Target]()
 
 ## Performance
 
-Example benchmark results on an AMD EPYC 7763:
+Benchmark results of version 1.0.0 on an Intel Xeon with two cores:
 
 ~~~text
-BenchmarkAutomapper_Struct-2             1434258    825.6 ns/op     80 B/op     3 allocs/op
-BenchmarkAutomapper_NestedStruct-2       1000000   1091   ns/op    104 B/op     4 allocs/op
-BenchmarkAutomapper_Slice-2               663115   1945   ns/op    216 B/op    14 allocs/op
-BenchmarkAutomapper_Map-2                 515337   2413   ns/op    448 B/op    20 allocs/op
+BenchmarkAutomapper_Struct-2           372 ns/op     80 B/op     3 allocs/op
+BenchmarkAutomapper_NestedStruct-2     484 ns/op    104 B/op     4 allocs/op
+BenchmarkAutomapper_Slice-2            814 ns/op    208 B/op    13 allocs/op
+BenchmarkAutomapper_Map-2              967 ns/op    448 B/op    20 allocs/op
 ~~~
 
-Compared with the benchmarked `copier` implementation:
+An earlier version was compared with `copier` on another computer, an AMD EPYC 7763:
 
 ~~~text
                          Automapper       Copier
@@ -526,6 +527,8 @@ type Source struct {
 
 or a custom codec when explicit transformation logic is required.
 
+Slices, maps and pointers of the same type are shared with the source, not copied.
+
 Automapper does not attempt to perform arbitrary business-logic transformations automatically. It focuses on structural and type-compatible mapping.
 
 ## Cycle Loops
@@ -564,8 +567,15 @@ Automapper is designed around a few principles:
 
 ## Requirements
 
-Go 1.19+
+Go 1.26.1 or later.
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Changelog](CHANGELOG.md) and [roadmap](ROADMAP.md)
+- [Contributing](CONTRIBUTING.md), [Code of Conduct](CODE_OF_CONDUCT.md), [governance](GOVERNANCE.md), [maintainers](MAINTAINERS.md) and [adopters](ADOPTERS.md)
+- [Security](SECURITY.md) and [releases](RELEASE.md)
 
 ## License
 
-See the repository for license information.
+Automapper is licensed under the Apache License 2.0. See [LICENSE](LICENSE).
