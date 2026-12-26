@@ -1,3 +1,9 @@
+// Package automapper maps values between Go types.
+//
+// A codec is created once for a pair of types and can then be used for any
+// number of values, also concurrently. Structs are mapped by field name, which
+// the mapper tag can change. Lists, maps and pointers are mapped element by
+// element.
 package automapper
 
 import (
@@ -8,15 +14,23 @@ import (
 )
 
 type (
-	Codec        func(sourceValue RValue, targetValue RValue) error
+	// Codec maps sourceValue to targetValue. Both must have the concrete types the
+	// codec was created for, and the target must be settable.
+	Codec func(sourceValue RValue, targetValue RValue) error
+	// CodecFactory returns a codec for two types, or nil if it does not support
+	// them.
 	CodecFactory func(sourceType RType, targetType RType) Codec
 )
 
 var (
-	codecs       []CodecFactory
+	// codecs lists the factories in the order in which they are tried.
+	codecs []CodecFactory
+	// customCodecs holds the factories set with SetCustomCodecs.
 	customCodecs atomic.Pointer[[]CodecFactory]
 )
 
+// init sets the default factories. They cannot be set in the declaration,
+// because they refer to CreateCodec.
 func init() {
 	codecs = []CodecFactory{
 		CustomCodec,
@@ -29,6 +43,8 @@ func init() {
 	customCodecs.Store(&[]CodecFactory{})
 }
 
+// CustomCodec returns the codec of the first custom factory that supports the
+// types.
 func CustomCodec(sourceType RType, targetType RType) Codec {
 	codecs := customCodecs.Load()
 	if codecs == nil {
@@ -42,6 +58,8 @@ func CustomCodec(sourceType RType, targetType RType) Codec {
 	return nil
 }
 
+// AssignCodec assigns values without conversion. Slices, maps and pointers
+// inside them are shared with the source.
 func AssignCodec(sourceType RType, targetType RType) Codec {
 	if !sourceType.AssignableTo(targetType) {
 		return nil
@@ -53,6 +71,8 @@ func AssignCodec(sourceType RType, targetType RType) Codec {
 	}
 }
 
+// ConvertCodec maps types that Go can convert into each other. This includes an
+// integer to a string, which Go converts to a character.
 func ConvertCodec(sourceType RType, targetType RType) Codec {
 	if !sourceType.ConvertibleTo(targetType) {
 		return nil
@@ -150,8 +170,14 @@ func fieldCodec(sourceStruct RType, targetStruct RType, source reflect.StructFie
 	}
 
 	if noPointers && !throughPointer(sourceStruct, sourceIndex) && !throughPointer(targetStruct, targetIndex) {
+		if len(sourceIndex) == 1 && len(targetIndex) == 1 {
+			sourceField, targetField := sourceIndex[0], targetIndex[0]
+			return func(sourceValue, targetValue RValue) error {
+				return codec(plainValue(sourceValue.Field(sourceField)), plainValue(targetValue.Field(targetField)))
+			}
+		}
 		return func(sourceValue, targetValue RValue) error {
-			return codec(valueOf(sourceValue.FieldByIndex(sourceIndex)), valueOf(targetValue.FieldByIndex(targetIndex)))
+			return codec(plainValue(sourceValue.FieldByIndex(sourceIndex)), plainValue(targetValue.FieldByIndex(targetIndex)))
 		}
 	}
 
@@ -238,6 +264,8 @@ func hasPrefix(prefixes [][]int, index []int) bool {
 	return false
 }
 
+// ArrayCodec maps slices and arrays element by element. If the target is a
+// shorter array, the remaining elements are left out.
 func ArrayCodec(sourceType RType, targetType RType) Codec {
 	if (sourceType.Kind() != reflect.Slice && sourceType.Kind() != reflect.Array) || (targetType.Kind() != reflect.Slice && targetType.Kind() != reflect.Array) {
 		return nil
@@ -249,10 +277,7 @@ func ArrayCodec(sourceType RType, targetType RType) Codec {
 	if codec == nil {
 		return nil
 	}
-	n := targetElem.PointerCount()
-	// The same value is reused for every element, so one that can be mapped in
-	// part has to be cleared first.
-	reset := mappedInPart(targetElemType)
+	set := elementCodec(codec, typeOf(sourceType.Elem()), targetElem)
 
 	return func(sourceValue, targetValue RValue) error {
 		if targetType.Kind() == reflect.Slice {
@@ -260,23 +285,17 @@ func ArrayCodec(sourceType RType, targetType RType) Codec {
 				targetValue.SetAt(valueOf(reflect.MakeSlice(targetType.GoType(), sourceValue.Len(), sourceValue.Len())), targetValue.PointerCount())
 			}
 		}
-		target := valueOf(reflect.New(targetElemType.GoType()).Elem())
 		targetValue = targetValue.Refresh().ConcreteValue()
 		for i := range min(sourceValue.Len(), targetValue.Len()) {
-			if reset {
-				target.SetZero()
-			}
-			src := valueOf(sourceValue.Index(i))
-			err := codec(src, target)
-			if err != nil {
+			if err := set(sourceValue.Index(i), targetValue.Index(i)); err != nil {
 				return err
 			}
-			targetValue.Index(i).Set(target.Reference(n).Value)
 		}
 		return nil
 	}
 }
 
+// MapCodec maps the keys and values of maps.
 func MapCodec(sourceType RType, targetType RType) Codec {
 	if sourceType.Kind() != reflect.Map || targetType.Kind() != reflect.Map {
 		return nil
@@ -291,9 +310,6 @@ func MapCodec(sourceType RType, targetType RType) Codec {
 	keyType := targetKeyRawType.ConcreteType()
 	valueType := targetValueRawType.ConcreteType()
 
-	keyN := targetKeyRawType.PointerCount()
-	valueN := targetValueRawType.PointerCount()
-
 	keyCodec := CreateCodec(sourceKeyRawType.ConcreteType(), keyType.ConcreteType())
 	if keyCodec == nil {
 		return nil
@@ -303,39 +319,77 @@ func MapCodec(sourceType RType, targetType RType) Codec {
 		return nil
 	}
 
-	reset := mappedInPart(valueType)
+	setKey := elementCodec(keyCodec, sourceKeyRawType, targetKeyRawType)
+	setValue := elementCodec(valueCodec, sourceValueRawType, targetValueRawType)
 
 	return func(sourceValue, targetValue RValue) error {
 		mapRange := sourceValue.MapRange()
 		targetValue.Set(reflect.MakeMapWithSize(targetType.GoType(), sourceValue.Len()))
-		key := valueOf(New(keyType).Elem())
-		value := valueOf(New(valueType).Elem())
+		// The same key and value are reused for every entry, so they have to be
+		// cleared first.
+		key := reflect.New(targetKeyRawType.GoType()).Elem()
+		value := reflect.New(targetValueRawType.GoType()).Elem()
 		for mapRange.Next() {
-			if reset {
-				value.SetZero()
-			}
-			if err := keyCodec(valueOf(mapRange.Key()).ConcreteValue(), key); err != nil {
+			key.SetZero()
+			value.SetZero()
+			if err := setKey(mapRange.Key(), key); err != nil {
 				return err
 			}
-			if err := valueCodec(valueOf(mapRange.Value()).ConcreteValue(), value); err != nil {
-
+			if err := setValue(mapRange.Value(), value); err != nil {
 				return err
 			}
-			targetValue.SetMapIndex(key.Reference(keyN).Value, value.Reference(valueN).Value)
+			targetValue.SetMapIndex(key, value)
 		}
 		return nil
 	}
 }
 
-// mappedInPart reports whether mapping to t can leave some of it untouched.
-func mappedInPart(t RType) bool {
-	switch t.Kind() {
-	case reflect.Struct, reflect.Array, reflect.Slice, reflect.Map:
-		return true
+// elementCodec returns a function that maps an element of a list or a map to
+// target, which must be zero. A nil pointer leaves it that way. It picks the
+// cheapest way to do so for the types at hand.
+func elementCodec(codec Codec, sourceType RType, targetType RType) func(source reflect.Value, target reflect.Value) error {
+	targetConcrete, targetPointers := targetType.ConcreteType(), targetType.PointerCount()
+
+	if sourceType.PointerCount() == 0 && targetPointers == 0 {
+		return func(source, target reflect.Value) error {
+			return codec(plainValue(source), plainValue(target))
+		}
 	}
-	return false
+
+	// Pointers of the same type are assigned as they are.
+	if sourceType.AssignableTo(targetType.GoType()) && CustomCodec(sourceType.ConcreteType(), targetConcrete) == nil {
+		return func(source, target reflect.Value) error {
+			target.Set(source)
+			return nil
+		}
+	}
+
+	return func(source, target reflect.Value) error {
+		_, concrete := deReference(source)
+		if !concrete.IsValid() {
+			return nil
+		}
+		if targetPointers == 0 {
+			return codec(plainValue(concrete), plainValue(target))
+		}
+		value := plainValue(reflect.New(targetConcrete.GoType()).Elem())
+		if err := codec(plainValue(concrete), value); err != nil {
+			return err
+		}
+		target.Set(value.Reference(targetPointers).Value)
+		return nil
+	}
 }
 
+// plainValue is valueOf without following pointers. It is for values that are not
+// pointers, or that are assigned as they are.
+func plainValue(v reflect.Value) RValue {
+	return RValue{Value: v, cv: v}
+}
+
+// CreateCodec returns a codec for two concrete types, or nil if they cannot be
+// mapped. Fields of a struct that cannot be mapped are left out. It does not
+// end for recursive types; check them with DetectCycleLoop.
 func CreateCodec(src RType, target RType) Codec {
 	for _, p := range codecs {
 		if fn := p(src, target); fn != nil {
@@ -345,6 +399,9 @@ func CreateCodec(src RType, target RType) Codec {
 	return nil
 }
 
+// CreateCodecFor returns a function that maps a T to an R. It returns nil if
+// the types cannot be mapped. If R is recursive, the function always returns an
+// error.
 func CreateCodecFor[T any, R any]() func(in *T) (*R, error) {
 	src := TypeFor[T]()
 	target := TypeFor[R]()
@@ -368,6 +425,8 @@ func CreateCodecFor[T any, R any]() func(in *T) (*R, error) {
 	}
 }
 
+// CreateCustomCodec returns a factory that maps T to R with codec. Pass it to
+// SetCustomCodecs.
 func CreateCustomCodec[T any, R any](codec func(RValue) (RValue, error)) CodecFactory {
 	src := TypeFor[T]()
 	tgt := TypeFor[R]()
@@ -394,6 +453,8 @@ func CreateCustomCodec[T any, R any](codec func(RValue) (RValue, error)) CodecFa
 	}
 }
 
+// SetCustomCodecs replaces all custom factories. They take precedence over the
+// built-in ones, but do not affect codecs that already exist.
 func SetCustomCodecs(codecs []CodecFactory) {
 	copied := append([]CodecFactory(nil), codecs...)
 	customCodecs.Store(&copied)
